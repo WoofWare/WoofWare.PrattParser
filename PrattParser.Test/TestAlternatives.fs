@@ -198,3 +198,148 @@ module TestAlternatives =
             Assert.Throws<System.InvalidOperationException> (fun () -> parse parser "[x]!" |> ignore)
 
         Assert.That (ex, Is.SameAs error)
+
+    let private withMinus parser =
+        Parser.withUnaryPrefix '-' ((), 9) (fun x -> "-" + x) parser
+
+    [<Test>]
+    let ``The longest rule wins across empty and populated segments before any constructor runs`` () =
+        let mutable calls = []
+
+        let construct name args =
+            calls <- name :: calls
+            show name args
+
+        // On (-a,b) the first '-' is a boundary for one family and a prefix for the other.
+        // Extending the empty rule past ')' fails, leaving the shorter rule viable.
+        for sharedBoundary, prefix, prefixArgs in [ "", "", "" ; "_", "x_", "x," ] do
+            let grammar =
+                basic
+                |> withMinus
+                |> Parser.withBracketLike '(' (rule false (sharedBoundary + "-,)!") false (construct "extension"))
+
+            for empty in [ "-" ; "-," ; "-,)" ] do
+                for populated in [ ",)" ; "," ] do
+                    let left = rule false (sharedBoundary + empty) false (construct "empty")
+                    let right = rule false (sharedBoundary + populated) false (construct "populated")
+
+                    for parser in bothOrders '(' left right grammar do
+                        calls <- []
+                        let input = "(" + prefix + "-a,b)"
+
+                        match compare empty.Length populated.Length with
+                        | 0 ->
+                            let ex = Assert.Throws<System.Exception> (fun () -> parse parser input |> ignore)
+                            Assert.That (ex.Message, Does.Contain "Ambiguous")
+                            calls |> shouldEqual []
+                        | n when n < 0 ->
+                            parse parser input |> shouldEqual ("populated(" + prefixArgs + "-a,b)", [])
+                            calls |> shouldEqual [ "populated" ]
+                        | _ ->
+                            let expected =
+                                if empty = "-," then
+                                    "empty(" + prefixArgs + "_,a)", [ 'b' ; ')' ]
+                                else
+                                    "empty(" + prefixArgs + "_,a,b)", []
+
+                            parse parser input |> shouldEqual expected
+                            calls |> shouldEqual [ "empty" ]
+
+    [<Test>]
+    let ``A tie on a shorter path cannot mask a deeper match`` () =
+        let losing = rule false "-" false (fun _ -> failwith "losing constructor")
+
+        let parser =
+            basic
+            |> withMinus
+            |> Parser.withBracketLike '(' losing
+            |> Parser.withBracketLike '(' losing
+            |> Parser.withBracketLike '(' (rule false ",)" false (show "pair"))
+
+        parse parser "(-a,b)" |> shouldEqual ("pair(-a,b)", [])
+
+    [<Test>]
+    let ``Nested unary retries share operands but keep their own binding powers`` () =
+        let mutable atoms = 0
+        let mutable groups = 0
+
+        let countedAtom input token =
+            if token = 'a' then
+                atoms <- atoms + 1
+
+            atom input token
+
+        let group args =
+            groups <- groups + 1
+            show "group" args
+
+        let parser =
+            Parser.make id countedAtom
+            |> withMinus
+            |> Parser.withInfix '+' (5, 6) (fun l r -> "add(" + l + "," + r + ")")
+            |> Parser.withBracketLike '(' (rule false ")" false group)
+            |> Parser.withBracketLike '(' (rule false "-,)" false (show "long"))
+
+        for depth in [ 1 ; 5 ; 15 ] do
+            atoms <- 0
+            groups <- 0
+            let nested = String.replicate depth "(-" + "a" + String.replicate depth ")"
+            let expected = String.replicate depth "group(-" + "a" + String.replicate depth ")"
+            parse parser nested |> shouldEqual (expected, [])
+            (atoms, groups) |> shouldEqual (1, depth)
+
+        // The empty path reads (a+b) at binding 0. Unary minus needs just a at binding 9.
+        parse parser "(-a+b)" |> shouldEqual ("group(add(-a,b))", [])
+        parse parser "(-a+b,c)" |> shouldEqual ("long(_,add(a,b),c)", [])
+
+    [<Test>]
+    let ``Retries at the same binding power share the entire expression`` () =
+        let mutable additions = 0
+
+        let add l r =
+            additions <- additions + 1
+            "add(" + l + "," + r + ")"
+
+        let parser =
+            basic
+            |> Parser.withUnaryPrefix '-' ((), 0) (fun x -> "-" + x)
+            |> Parser.withInfix '+' (5, 6) add
+            |> Parser.withBracketLike '(' (rule false ")" false (show "group"))
+            |> Parser.withBracketLike '(' (rule false "-,)" false (show "long"))
+
+        parse parser "(-a+b)" |> shouldEqual ("group(-add(a,b))", [])
+        additions |> shouldEqual 1
+
+    [<Test>]
+    let ``An unmatched empty suffix still permits a postfix before the enclosing delimiter`` () =
+        let grammar =
+            basic
+            |> Parser.withUnaryPostfix '!' (10, ()) (fun x -> x + "!")
+            |> Parser.withBracketLike '!' (rule true ":]" false (show "index"))
+            |> Parser.withBracketLike '(' (rule false ":)" false (show "pair"))
+
+        for parser in
+            [
+                grammar
+                grammar |> Parser.withBracketLike '!' (rule true "]" false (show "other"))
+            ] do
+            parse parser "(a!:b)" |> shouldEqual ("pair(a!,b)", [])
+            parse parser "a!:b" |> shouldEqual ("a!", [ ':' ; 'b' ])
+            parse parser "a!:b]" |> shouldEqual ("index(a,_,b)", [])
+
+    [<Test>]
+    let ``A delimiter seen immediately is ineligible for the populated segment`` () =
+        let grammar =
+            basic
+            |> withMinus
+            |> Parser.withBracketLike '(' (rule false "-)" false (show "split"))
+
+        for parser in
+            [
+                grammar
+                grammar |> Parser.withBracketLike '(' (rule false ")" false (show "group"))
+            ] do
+            parse parser "(-a)" |> shouldEqual ("split(_,a)", [])
+
+            let ex = Assert.Throws<System.Exception> (fun () -> parse parser "(-a-b)" |> ignore)
+            Assert.That (ex.Message, Does.Contain "Failed to parse any bracket-like")

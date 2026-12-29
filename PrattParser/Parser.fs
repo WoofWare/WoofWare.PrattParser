@@ -40,8 +40,9 @@ type BracketLikeParser<'tokenTag, 'expr> =
         ///
         /// Each element is Some expr if that segment contained content, or None if the segment
         /// was empty. For segments before the final boundary token, a segment is empty if the next
-        /// token is immediately a boundary token. For the final segment (when ConsumeAfterFinalToken=true),
-        /// a segment is empty if the token stream is empty.
+        /// token is the delimiter expected by this rule. Other rules may read the same token as
+        /// part of an expression. For the final segment (when ConsumeAfterFinalToken=true), a
+        /// segment is empty if the token stream is empty.
         /// For example, `[]` would pass `[None]` to a construct with one boundary token.
         Construct : 'expr option list -> 'expr
     }
@@ -232,69 +233,118 @@ module Parser =
 
     // A missing delimiter lets the Pratt loop try the same token as an operator.
     // A malformed operand is an error unless an enclosing alternative can finish.
-    type private BracketMatch<'token, 'expr> =
-        | Matched of 'expr * 'token list
+    type private BracketMatch<'token, 'value> =
+        | Matched of 'value
         | NoMatch
         | Malformed of SyntaxError<'token>
+
+    // Defer both construction and ambiguity until the winning depth is known.
+    type private Candidate<'token, 'expr> =
+        | Unique of ('expr option list -> 'expr) * 'expr option list * 'token list
+        | Tied
+
+    let private best emptySegment populatedSegment : BracketMatch<'token, int * Candidate<'token, 'expr>> =
+        match emptySegment, populatedSegment with
+        | Matched (left, _), Matched (right, _) when left = right -> Matched (left, Tied)
+        | Matched (left, _), Matched (right, _) when left > right -> emptySegment
+        | _, Matched _ -> populatedSegment
+        // Retain the original delimiter mismatch if the speculative operand failed.
+        | _ -> emptySegment
+
+    type private ParseResult<'token, 'expr> = Result<'expr * 'token list, SyntaxError<'token>>
+
+    // A list tail identifies a position without comparing tokens. Starting an operand
+    // is independent of minBinding, but continuing with operators depends on it.
+    type private CachedParse<'token, 'expr> =
+        {
+            Operand : ParseResult<'token, 'expr>
+            ByBinding : Map<int, ParseResult<'token, 'expr>>
+        }
+
+    type private Cache<'token, 'expr> = System.Collections.Generic.Dictionary<'token list, CachedParse<'token, 'expr>>
 
     let rec private parseBracketLike
         (parser : Parser<'tokenTag, 'token, 'expr>)
         (inputString : string)
+        (cache : Cache<'token, 'expr> option)
         (opener : 'token)
-        (node : Brackets<'tokenTag, 'expr>)
-        (args : 'expr option list)
+        (root : Brackets<'tokenTag, 'expr>)
+        (initial : 'expr option list)
         (tokens : 'token list)
-        : BracketMatch<'token, 'expr>
+        : BracketMatch<'token, 'expr * 'token list>
         =
-        let ambiguous () =
-            failwithf "Ambiguous parse for bracket-like construct at %+A" opener
+        let rec search cache node depth args tokens =
+            let finishHere otherwise =
+                match node.FinishHere with
+                | [] -> otherwise
+                | [ construct ] -> Matched (depth, Unique (construct, args, tokens))
+                | _ -> Matched (depth, Tied)
 
-        // A rule ending here owns none of the lookahead, even if a longer
-        // alternative parsed an entire expression before failing.
-        let finishHere otherwise =
-            match node.FinishHere with
-            | [] -> otherwise
-            | [ construct ] -> Matched (construct (List.rev args), tokens)
-            | _ -> ambiguous ()
+            let finishAfter last rest otherwise =
+                match node.FinishAfterBody, node.FinishHere with
+                | [], _ -> finishHere otherwise
+                | [ construct ], [] -> Matched (depth, Unique (construct, last :: args, rest))
+                | _ -> Matched (depth, Tied)
 
-        let finishAfter last rest otherwise =
-            match node.FinishAfterBody, node.FinishHere with
-            | [], _ -> finishHere otherwise
-            | [ construct ], [] -> Matched (construct (List.rev (last :: args)), rest)
-            | _ -> ambiguous ()
-
-        let advance segment remaining =
-            match remaining with
-            | [] -> NoMatch
-            | boundary :: tail ->
-                match Map.tryFind (parser.GetTag boundary) node.Next with
-                | None -> NoMatch
-                | Some child -> parseBracketLike parser inputString opener child (segment :: args) tail
-
-        if Map.isEmpty node.Next && node.FinishAfterBody.IsEmpty then
-            finishHere NoMatch
-        else
-            match tokens with
-            | [] -> finishAfter None [] (Malformed MissingOperand)
-            | _ ->
-                match advance None tokens with
-                | Matched _ as matched -> matched
-                | _ ->
-                    // In "if x then y", y is both a potential segment before
-                    // "else" and the last argument of the shorter rule.
-                    match parseInner parser inputString tokens 0 with
+            let populated cache next =
+                if Map.isEmpty next && node.FinishAfterBody.IsEmpty then
+                    finishHere NoMatch
+                else
+                    // A single parse supplies both the next boundary and a trailing
+                    // clause, as in the shared body of if-then and if-then-else.
+                    match parseInner parser inputString cache tokens 0 with
                     | Error error -> finishHere (Malformed error)
                     | Ok (body, rest) ->
-                        match advance (Some body) rest with
-                        | Matched _ as matched -> matched
+                        let longer =
+                            match rest with
+                            | [] -> NoMatch
+                            | boundary :: tail ->
+                                match Map.tryFind (parser.GetTag boundary) next with
+                                | None -> NoMatch
+                                | Some child -> search cache child (depth + 1) (Some body :: args) tail
+
+                        match longer with
+                        | Matched _ -> longer
                         | mismatch -> finishAfter (Some body) rest mismatch
+
+            match tokens with
+            | [] -> finishAfter None [] (Malformed MissingOperand)
+            | _ when Map.isEmpty node.Next -> populated cache node.Next
+            | first :: tail ->
+                let tag = parser.GetTag first
+
+                match Map.tryFind tag node.Next with
+                | None -> populated cache node.Next
+                | Some child ->
+                    // This delimiter requires an empty segment only on its own edge.
+                    // Other edges can still accept the token as part of an operand.
+                    let others = Map.remove tag node.Next
+
+                    let shared =
+                        match cache with
+                        | None when not (Map.isEmpty others && node.FinishAfterBody.IsEmpty) ->
+                            Some (Cache (HashIdentity.Reference))
+                        | _ -> cache
+
+                    let empty = search shared child (depth + 1) (None :: args) tail
+
+                    match empty with
+                    | Matched _ when Map.isEmpty others -> empty
+                    | _ -> best empty (populated shared others)
+
+        match search cache root 0 initial tokens with
+        | Matched (_, Unique (construct, args, rest)) -> Matched (construct (List.rev args), rest)
+        | Matched (_, Tied) -> failwithf "Ambiguous parse for bracket-like construct at %+A" opener
+        | NoMatch -> NoMatch
+        | Malformed error -> Malformed error
 
     and private parseInner
         (parser : Parser<'tokenTag, 'token, 'expr>)
         (inputString : string)
+        (cache : Cache<'token, 'expr> option)
         (tokens : 'token list)
         (minBinding : int)
-        : Result<'expr * 'token list, SyntaxError<'token>>
+        : ParseResult<'token, 'expr>
         =
         let start first rest =
             match parser.Atom inputString first with
@@ -305,14 +355,14 @@ module Parser =
 
             match Map.tryFind tag parser.PrefixBrackets with
             | Some root ->
-                match parseBracketLike parser inputString first root [] rest with
+                match parseBracketLike parser inputString cache first root [] rest with
                 | Matched (value, rest) -> Ok (value, rest)
                 | NoMatch -> Error (UnmatchedBracket first)
                 | Malformed error -> Error error
             | None ->
                 match Map.tryFind tag parser.UnaryPrefix with
                 | Some (((), precedence), assemble) ->
-                    match parseInner parser inputString rest precedence with
+                    match parseInner parser inputString cache rest precedence with
                     | Ok (rhs, remaining) -> Ok (assemble rhs, remaining)
                     | Error error -> Error error
                 | None -> Error (UnexpectedToken first)
@@ -326,7 +376,7 @@ module Parser =
 
             let bracket =
                 match Map.tryFind tag parser.SuffixBrackets with
-                | Some root -> parseBracketLike parser inputString op root [ Some lhs ] rest
+                | Some root -> parseBracketLike parser inputString cache op root [ Some lhs ] rest
                 | None -> NoMatch
 
             match bracket with
@@ -344,17 +394,37 @@ module Parser =
 
             match Map.tryFind tag parser.Infix with
             | Some ((leftBinding, rightBinding), construct) when leftBinding >= minBinding ->
-                match parseInner parser inputString rest rightBinding with
+                match parseInner parser inputString cache rest rightBinding with
                 | Ok (rhs, remaining) -> go (construct lhs rhs) remaining
                 | Error error -> Error error
             | _ -> Ok (lhs, tokens)
 
-        match tokens with
-        | [] -> Error MissingOperand
-        | first :: rest ->
-            match start first rest with
+        let continueFrom operand =
+            match operand with
             | Ok (lhs, remaining) -> go lhs remaining
             | Error error -> Error error
+
+        match tokens, cache with
+        | [], _ -> Error MissingOperand
+        | first :: rest, None -> continueFrom (start first rest)
+        | first :: rest, Some entries ->
+            let operand, byBinding =
+                match entries.TryGetValue tokens with
+                | true, entry -> entry.Operand, entry.ByBinding
+                | false, _ -> start first rest, Map.empty
+
+            match Map.tryFind minBinding byBinding with
+            | Some result -> result
+            | None ->
+                let result = continueFrom operand
+
+                entries.[tokens] <-
+                    {
+                        Operand = operand
+                        ByBinding = Map.add minBinding result byBinding
+                    }
+
+                result
 
     /// Execute the given parser against a string which was tokenised in the given way.
     /// We give you the string so that you may have your tokens slice into it.
@@ -366,7 +436,7 @@ module Parser =
         (tokens : 'token list)
         : 'expr * 'token list
         =
-        match parseInner parser inputString tokens 0 with
+        match parseInner parser inputString None tokens 0 with
         | Ok result -> result
         | Error MissingOperand -> failwith "cannot parse an empty list of tokens"
         | Error (UnexpectedToken token) -> failwithf "didn't get an atom or prefix, got: %+A" token
