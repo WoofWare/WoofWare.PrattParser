@@ -11,6 +11,7 @@
   <ItemGroup>
     <Compile Include="TestLexer.fs"/>
     <Compile Include="TestParser.fs"/>
+    <Compile Include="TestAlternatives.fs"/>
     <Compile Include="TestSurface.fs" />
   </ItemGroup>
 

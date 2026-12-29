@@ -46,6 +46,47 @@ type BracketLikeParser<'tokenTag, 'expr> =
         Construct : 'expr option list -> 'expr
     }
 
+// Each edge consumes a segment followed by its delimiter. Several rules may end
+// at the same node. Ties only matter if that node wins.
+type private Brackets<'tag, 'expr when 'tag : comparison> =
+    {
+        FinishHere : ('expr option list -> 'expr) list
+        FinishAfterBody : ('expr option list -> 'expr) list
+        Next : Map<'tag, Brackets<'tag, 'expr>>
+    }
+
+[<RequireQualifiedAccess>]
+module private Brackets =
+    let empty =
+        {
+            FinishHere = []
+            FinishAfterBody = []
+            Next = Map.empty
+        }
+
+    let add (rule : BracketLikeParser<'tag, 'expr>) opener roots =
+        let rec insert remaining existing =
+            let node = defaultArg existing empty
+
+            match remaining with
+            | tag :: tail ->
+                Some
+                    { node with
+                        Next = Map.change tag (insert tail) node.Next
+                    }
+            | [] when rule.ConsumeAfterFinalToken ->
+                Some
+                    { node with
+                        FinishAfterBody = rule.Construct :: node.FinishAfterBody
+                    }
+            | [] ->
+                Some
+                    { node with
+                        FinishHere = rule.Construct :: node.FinishHere
+                    }
+
+        Map.change opener (insert rule.BoundaryTokens) roots
+
 /// An entity which knows how to parse a stream of 'tokens into an 'expr.
 type Parser<'tokenTag, 'token, 'expr> when 'tokenTag : comparison =
     private
@@ -55,7 +96,8 @@ type Parser<'tokenTag, 'token, 'expr> when 'tokenTag : comparison =
             UnaryPostfix : Map<'tokenTag, (int * unit) * ('expr -> 'expr)>
             Infix : Map<'tokenTag, (int * int) * ('expr -> 'expr -> 'expr)>
             Atom : string -> 'token -> 'expr option
-            BracketLike : Map<'tokenTag, BracketLikeParser<'tokenTag, 'expr> list>
+            PrefixBrackets : Map<'tokenTag, Brackets<'tokenTag, 'expr>>
+            SuffixBrackets : Map<'tokenTag, Brackets<'tokenTag, 'expr>>
         }
 
 /// Module for constructing and executing Parsers.
@@ -78,7 +120,8 @@ module Parser =
             UnaryPostfix = Map.empty
             Infix = Map.empty
             Atom = atoms
-            BracketLike = Map.empty
+            PrefixBrackets = Map.empty
+            SuffixBrackets = Map.empty
         }
 
     /// Add a prefix operator to this parser.
@@ -162,214 +205,156 @@ module Parser =
     /// Add a bracket-like parser to the parser, introduced by a given delimiter.
     /// See the docs for BracketLikeParser.
     ///
-    /// If you have multiple `BracketLikeParser`s, each with the same beginning delimiter,
-    /// we will try them all, and return the valid one which had the most bracket-like tokens in.
-    /// It's probably possible to create an ambiguous parse this way with an inappropriate grammar;
-    /// if this happens while parsing, we throw.
+    /// Only rules whose ConsumeBeforeInitialToken agrees with the presence of a left operand
+    /// compete. Among them the most matched boundaries win. A tie at the winning depth throws
+    /// before either tied constructor runs. Exceptions from user callbacks propagate.
     let withBracketLike<'tokenTag, 'token, 'expr when 'tokenTag : comparison>
         (tokenType : 'tokenTag)
         (toAdd : BracketLikeParser<'tokenTag, 'expr>)
         (parser : Parser<'tokenTag, 'token, 'expr>)
         : Parser<'tokenTag, 'token, 'expr>
         =
-        { parser with
-            BracketLike =
-                parser.BracketLike
-                |> Map.change
-                    tokenType
-                    (fun existing ->
-                        match existing with
-                        | None -> Some [ toAdd ]
-                        | Some existing -> Some (toAdd :: existing)
-                    )
-        }
+        if toAdd.ConsumeBeforeInitialToken then
+            { parser with
+                SuffixBrackets = Brackets.add toAdd tokenType parser.SuffixBrackets
+            }
+        else
+            { parser with
+                PrefixBrackets = Brackets.add toAdd tokenType parser.PrefixBrackets
+            }
+
+    // Only syntax failures participate in fallback. Ambiguity and exceptions from
+    // the caller's atom and constructor functions propagate unchanged.
+    type private SyntaxError<'token> =
+        | MissingOperand
+        | UnexpectedToken of 'token
+        | UnmatchedBracket of 'token
+
+    // A missing delimiter lets the Pratt loop try the same token as an operator.
+    // A malformed operand is an error unless an enclosing alternative can finish.
+    type private BracketMatch<'token, 'expr> =
+        | Matched of 'expr * 'token list
+        | NoMatch
+        | Malformed of SyntaxError<'token>
 
     let rec private parseBracketLike
         (parser : Parser<'tokenTag, 'token, 'expr>)
         (inputString : string)
-        (subParsers : BracketLikeParser<'tokenTag, 'expr> list)
-        (exprsSoFar : 'expr option list)
+        (opener : 'token)
+        (node : Brackets<'tokenTag, 'expr>)
+        (args : 'expr option list)
         (tokens : 'token list)
-        : ('expr * 'token list) list
+        : BracketMatch<'token, 'expr>
         =
-        let subParsersEnded, subParsersContinuing =
-            subParsers |> List.partition _.BoundaryTokens.IsEmpty
+        let ambiguous () =
+            failwithf "Ambiguous parse for bracket-like construct at %+A" opener
 
-        let fromSubParsersContinuing =
-            // If there are any subparsers expecting further boundary tokens,
-            // then we should get the next contents so that we can provide it to them.
-            // But if there aren't any such subparsers, we don't have to (and indeed
-            // it would be incorrect to, because the token stream might validly have ended).
-            if subParsersContinuing.IsEmpty then
-                []
-            else
+        // A rule ending here owns none of the lookahead, even if a longer
+        // alternative parsed an entire expression before failing.
+        let finishHere otherwise =
+            match node.FinishHere with
+            | [] -> otherwise
+            | [ construct ] -> Matched (construct (List.rev args), tokens)
+            | _ -> ambiguous ()
 
-            // Check if the next token is a boundary token (indicating an empty segment)
-            let nextIsBoundary =
-                match tokens with
-                | [] -> false
-                | next :: _ ->
-                    subParsersContinuing
-                    |> List.exists (fun sp ->
-                        match sp.BoundaryTokens with
-                        | [] -> failwith "logic error: continuing parser has empty boundary tokens"
-                        | head :: _ -> head = parser.GetTag next
-                    )
+        let finishAfter last rest otherwise =
+            match node.FinishAfterBody, node.FinishHere with
+            | [], _ -> finishHere otherwise
+            | [ construct ], [] -> Matched (construct (List.rev (last :: args)), rest)
+            | _ -> ambiguous ()
 
-            if nextIsBoundary then
-                // Empty segment - next token is a boundary
-                match tokens with
-                | [] -> failwith "logic error: nextIsBoundary was true but tokens is empty"
-                | next :: rest ->
+        let advance segment remaining =
+            match remaining with
+            | [] -> NoMatch
+            | boundary :: tail ->
+                match Map.tryFind (parser.GetTag boundary) node.Next with
+                | None -> NoMatch
+                | Some child -> parseBracketLike parser inputString opener child (segment :: args) tail
 
-                // Which bracket-like parsers match this boundary token?
-                let subParsersContinuing =
-                    subParsersContinuing
-                    |> List.choose (fun subParser ->
-                        match subParser.BoundaryTokens with
-                        | [] -> failwith "logic error, this was ruled out earlier"
-                        | head :: boundary ->
-                            if head = parser.GetTag next then
-                                Some
-                                    { subParser with
-                                        BoundaryTokens = boundary
-                                    }
-                            else
-                                None
-                    )
-
-                // Proceed with None for this empty segment
-                parseBracketLike parser inputString subParsersContinuing (None :: exprsSoFar) rest
-            else
-                // Non-empty segment - parse the content
-                let contents, rest = parseInner parser inputString tokens 0
-
-                match rest with
-                | [] ->
-                    // No valid parses down this path: we've run out of tokens despite all
-                    // bracket-like parsers expecting another boundary token
-                    []
-                | next :: rest ->
-
-                // Which bracket-like parsers are now ruled out by the next bracket-like token?
-                let subParsersContinuing =
-                    subParsersContinuing
-                    |> List.choose (fun subParser ->
-                        match subParser.BoundaryTokens with
-                        | [] -> failwith "logic error, this was ruled out earlier"
-                        | head :: boundary ->
-                            if head = parser.GetTag next then
-                                Some
-                                    { subParser with
-                                        BoundaryTokens = boundary
-                                    }
-                            else
-                                None
-                    )
-
-                // And proceed with the ones which are still valid.
-                parseBracketLike parser inputString subParsersContinuing (Some contents :: exprsSoFar) rest
-
-        // We'll only consider bracket-like parsers which have already consumed all they want to consume
-        // if no other parser wanted to consume more. (That is, `if-then-else` is preferred to `if-then`
-        // as long as `if-then-else` succeeded, but if `if-then-else` failed, we'll fall back to `if-then`.)
-        if fromSubParsersContinuing.IsEmpty then
-            subParsersEnded
-            |> List.map (fun subParser ->
-                if subParser.ConsumeAfterFinalToken then
-                    // Check if the final segment is empty
-                    match tokens with
-                    | [] ->
-                        // Empty final segment
-                        subParser.Construct (List.rev (None :: exprsSoFar)), tokens
-                    | _ ->
-                        // Non-empty final segment
-                        let contents, rest = parseInner parser inputString tokens 0
-                        subParser.Construct (List.rev (Some contents :: exprsSoFar)), rest
-                else
-                    subParser.Construct (List.rev exprsSoFar), tokens
-            )
+        if Map.isEmpty node.Next && node.FinishAfterBody.IsEmpty then
+            finishHere NoMatch
         else
-            fromSubParsersContinuing
+            match tokens with
+            | [] -> finishAfter None [] (Malformed MissingOperand)
+            | _ ->
+                match advance None tokens with
+                | Matched _ as matched -> matched
+                | _ ->
+                    // In "if x then y", y is both a potential segment before
+                    // "else" and the last argument of the shorter rule.
+                    match parseInner parser inputString tokens 0 with
+                    | Error error -> finishHere (Malformed error)
+                    | Ok (body, rest) ->
+                        match advance (Some body) rest with
+                        | Matched _ as matched -> matched
+                        | mismatch -> finishAfter (Some body) rest mismatch
 
-    /// The input string is only required so that the tokens have something to slice into.
     and private parseInner
         (parser : Parser<'tokenTag, 'token, 'expr>)
         (inputString : string)
         (tokens : 'token list)
         (minBinding : int)
-        : 'expr * 'token list
+        : Result<'expr * 'token list, SyntaxError<'token>>
         =
-        match tokens with
-        | [] -> failwith "cannot parse an empty list of tokens"
-        | firstToken :: rest ->
-
-        let lhs, rest =
-            match parser.Atom inputString firstToken with
-            | Some token -> token, rest
+        let start first rest =
+            match parser.Atom inputString first with
+            | Some atom -> Ok (atom, rest)
             | None ->
 
-            match Map.tryFind (parser.GetTag firstToken) parser.BracketLike with
-            | Some parse ->
-                // This is an ambiguous parse if multiple parsers genuinely matched.
-                // (We already filter to the longest possible matching parser.)
-                match parseBracketLike parser inputString parse [] rest with
-                | [] -> failwithf "Failed to parse any bracket-like parsers for %+A" firstToken
-                | [ x ] -> x
-                | _ ->
-                    failwithf
-                        "Ambiguous parse for bracket-like construct. You should restrict the grammar. %+A"
-                        firstToken
+            let tag = parser.GetTag first
+
+            match Map.tryFind tag parser.PrefixBrackets with
+            | Some root ->
+                match parseBracketLike parser inputString first root [] rest with
+                | Matched (value, rest) -> Ok (value, rest)
+                | NoMatch -> Error (UnmatchedBracket first)
+                | Malformed error -> Error error
             | None ->
+                match Map.tryFind tag parser.UnaryPrefix with
+                | Some (((), precedence), assemble) ->
+                    match parseInner parser inputString rest precedence with
+                    | Ok (rhs, remaining) -> Ok (assemble rhs, remaining)
+                    | Error error -> Error error
+                | None -> Error (UnexpectedToken first)
 
-            match Map.tryFind (parser.GetTag firstToken) parser.UnaryPrefix with
-            | Some (((), precedence), assemble) ->
-                let rhs, rest = parseInner parser inputString rest precedence
-                assemble rhs, rest
-            | None -> failwithf "didn't get an atom or prefix, got: %+A" firstToken
-
-        let rec go (lhs : 'expr) (tokens : 'token list) : 'expr * 'token list =
+        let rec go (lhs : 'expr) (tokens : 'token list) =
             match tokens with
-            | [] -> lhs, []
+            | [] -> Ok (lhs, [])
             | op :: rest ->
 
-            let fromBracketed =
-                match Map.tryFind (parser.GetTag op) parser.BracketLike with
-                | Some parse ->
-                    let parse = parse |> List.filter _.ConsumeBeforeInitialToken
+            let tag = parser.GetTag op
 
-                    match parseBracketLike parser inputString parse [ Some lhs ] rest with
-                    | [ result ] -> Some result
-                    | _ :: _ -> failwithf "Ambiguous parse (multiple matches) at token %+A" op
-                    | [] -> None
-                | None -> None
+            let bracket =
+                match Map.tryFind tag parser.SuffixBrackets with
+                | Some root -> parseBracketLike parser inputString op root [ Some lhs ] rest
+                | None -> NoMatch
 
-            match fromBracketed with
-            | Some (lhs, rest) -> go lhs rest
-            | None ->
+            match bracket with
+            | Malformed error -> Error error
+            | Matched (result, remaining) -> go result remaining
+            | NoMatch ->
 
-            match Map.tryFind (parser.GetTag op) parser.UnaryPostfix with
+            match Map.tryFind tag parser.UnaryPostfix with
             | Some ((precedence, ()), construct) ->
                 if precedence < minBinding then
-                    lhs, op :: rest
+                    Ok (lhs, tokens)
                 else
                     go (construct lhs) rest
             | None ->
 
-            match Map.tryFind (parser.GetTag op) parser.Infix with
-            | Some ((leftBinding, rightBinding), construct) ->
-                if leftBinding < minBinding then
-                    lhs, op :: rest
-                else
+            match Map.tryFind tag parser.Infix with
+            | Some ((leftBinding, rightBinding), construct) when leftBinding >= minBinding ->
+                match parseInner parser inputString rest rightBinding with
+                | Ok (rhs, remaining) -> go (construct lhs rhs) remaining
+                | Error error -> Error error
+            | _ -> Ok (lhs, tokens)
 
-                let rhs, remainingTokens = parseInner parser inputString rest rightBinding
-
-                go (construct lhs rhs) remainingTokens
-            | None ->
-                // TODO: This could be function application!
-                lhs, op :: rest
-
-        go lhs rest
+        match tokens with
+        | [] -> Error MissingOperand
+        | first :: rest ->
+            match start first rest with
+            | Ok (lhs, remaining) -> go lhs remaining
+            | Error error -> Error error
 
     /// Execute the given parser against a string which was tokenised in the given way.
     /// We give you the string so that you may have your tokens slice into it.
@@ -381,4 +366,8 @@ module Parser =
         (tokens : 'token list)
         : 'expr * 'token list
         =
-        parseInner parser inputString tokens 0
+        match parseInner parser inputString tokens 0 with
+        | Ok result -> result
+        | Error MissingOperand -> failwith "cannot parse an empty list of tokens"
+        | Error (UnexpectedToken token) -> failwithf "didn't get an atom or prefix, got: %+A" token
+        | Error (UnmatchedBracket token) -> failwithf "Failed to parse any bracket-like parsers for %+A" token
